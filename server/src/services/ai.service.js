@@ -1,13 +1,19 @@
 // src/services/ai.service.js
 const crypto = require("crypto");
+const OpenAI = require("openai");
 
 const Chat = require("../models/Chat");
 const Message = require("../models/Message");
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-// You can set this to either: "gemini-2.5-pro" OR "models/gemini-2.5-pro"
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-pro";
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
 const AI_CACHE_TTL_SECONDS = Number(process.env.AI_CACHE_TTL_SECONDS || 86400);
+
+// -------------------- OpenAI client --------------------
+
+const openai = new OpenAI({
+  apiKey: OPENAI_API_KEY,
+});
 
 // -------------------- Guardrails --------------------
 
@@ -47,67 +53,17 @@ function validateBullets(bullets) {
   return true;
 }
 
-/**
- * Make fallback clearly "generic" so you can tell when Gemini didn’t personalize.
- * (You can revert to your nicer set later.)
- */
 function fallbackStaticBullets() {
   return [
     "Ask a clarifying question about what they’re working on right now.",
     "Share your current goal and what kind of help you’re looking for.",
-    "Identify one quick next step you can do within 48 hours.",
+    "Identify one concrete next step you can take within 48 hours.",
     "Suggest a short follow-up call or message to keep momentum.",
   ];
 }
 
-// -------------------- Gemini call (REST, v1) --------------------
-
-async function callGeminiGenerateContent({ prompt }) {
-  if (!GEMINI_API_KEY) throw new Error("Missing GEMINI_API_KEY");
-
-  // Accept both "gemini-2.5-pro" and "models/gemini-2.5-pro"
-  const modelPath = GEMINI_MODEL.startsWith("models/")
-    ? GEMINI_MODEL
-    : `models/${GEMINI_MODEL}`;
-
-  const url = `https://generativelanguage.googleapis.com/v1/${modelPath}:generateContent?key=${encodeURIComponent(
-    GEMINI_API_KEY
-  )}`;
-
-  const body = {
-    contents: [{ role: "user", parts: [{ text: prompt }] }],
-    generationConfig: {
-      temperature: 0.4,
-      maxOutputTokens: 260,
-    },
-  };
-
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-
-  if (!resp.ok) {
-    const t = await resp.text().catch(() => "");
-    throw new Error(`Gemini error ${resp.status}: ${t}`);
-  }
-
-  const data = await resp.json();
-  return (
-    data?.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text)
-      .join("") || ""
-  );
-}
-
 // -------------------- Prompt helpers --------------------
 
-/**
- * Updated prompt:
- * - Forces personalization: MUST reference something from context
- * - If minimal context: ask probing/clarifying questions instead of generic advice
- */
 function buildSynergyPrompt(payload) {
   return `
 You generate "Synergy Bullets" for a conference networking chat.
@@ -121,31 +77,11 @@ Rules:
 - No links
 - No personal data (emails/phones)
 - Each bullet MUST reference something from CHAT_CONTEXT
-  (a topic, phrase, intent, or uncertainty from the messages)
 - If context is limited, generate clarifying or probing questions
-  instead of generic networking advice.
 
 CHAT_CONTEXT (sanitized):
 ${JSON.stringify(payload, null, 2)}
 `.trim();
-}
-
-function parseBulletsFromGeminiText(text) {
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed?.bullets)) return parsed.bullets;
-  } catch (_) {}
-
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      const parsed2 = JSON.parse(text.slice(start, end + 1));
-      if (Array.isArray(parsed2?.bullets)) return parsed2.bullets;
-    } catch (_) {}
-  }
-
-  return null;
 }
 
 // -------------------- Payload builder --------------------
@@ -191,12 +127,44 @@ async function buildAiPayloadForChat(chatId) {
   };
 }
 
+// -------------------- OpenAI call --------------------
+
+async function callOpenAI({ prompt }) {
+  if (!OPENAI_API_KEY) throw new Error("Missing OPENAI_API_KEY");
+
+  const resp = await openai.responses.create({
+    model: OPENAI_MODEL,
+    input: prompt,
+    temperature: 0.4,
+    max_output_tokens: 300,
+  });
+
+  return (resp.output_text || "").trim();
+}
+
+function parseBulletsFromText(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (Array.isArray(parsed?.bullets)) return parsed.bullets;
+  } catch (_) {}
+
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      const parsed2 = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(parsed2?.bullets)) return parsed2.bullets;
+    } catch (_) {}
+  }
+
+  return null;
+}
+
 // -------------------- Core: get synergy (cached) --------------------
 
 async function getSynergyForChat({ chatId, force }) {
   const { chat, payload, inputsHash } = await buildAiPayloadForChat(chatId);
 
-  // Guard: malformed chat → fallback only
   if (!Array.isArray(payload.memberIds) || payload.memberIds.length !== 2) {
     return {
       cached: false,
@@ -229,22 +197,21 @@ async function getSynergyForChat({ chatId, force }) {
   let bullets = null;
 
   try {
-    const raw = await callGeminiGenerateContent({
+    const raw = await callOpenAI({
       prompt: buildSynergyPrompt(payload),
     });
 
-    const parsed = parseBulletsFromGeminiText(raw);
+    const parsed = parseBulletsFromText(raw);
 
-    // Helpful debug (optional): see what Gemini returned if validation fails
     if (!parsed) {
-      console.log("AI DEBUG: Gemini returned non-JSON text:", raw);
+      console.log("AI DEBUG: OpenAI returned non-JSON text:", raw);
     } else if (!validateBullets(parsed)) {
-      console.log("AI DEBUG: Gemini bullets failed validation:", parsed);
+      console.log("AI DEBUG: OpenAI bullets failed validation:", parsed);
     } else {
       bullets = parsed;
     }
   } catch (err) {
-    console.error("Gemini synergy failed, fallback:", err.message);
+    console.error("OpenAI synergy failed, fallback:", err.message);
   }
 
   if (!bullets) bullets = fallbackStaticBullets();
@@ -252,18 +219,17 @@ async function getSynergyForChat({ chatId, force }) {
   const aiSynergy = {
     bullets,
     inputsHash,
-    model: GEMINI_MODEL,
+    model: OPENAI_MODEL,
     updatedAt: new Date(),
   };
 
-  // IMPORTANT: never chat.save()
   await Chat.updateOne({ _id: chat._id }, { $set: { aiSynergy } });
 
   return {
     cached: false,
     bullets,
     meta: {
-      model: GEMINI_MODEL,
+      model: OPENAI_MODEL,
       updatedAt: aiSynergy.updatedAt,
       inputsHash,
     },
@@ -301,3 +267,4 @@ async function sendSynergyToChat({ chatId, force }) {
 }
 
 module.exports = { getSynergyForChat, sendSynergyToChat };
+console.log("OPENAI KEY LOADED:", !!process.env.OPENAI_API_KEY);

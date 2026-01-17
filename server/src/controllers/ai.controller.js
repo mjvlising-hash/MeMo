@@ -1,8 +1,5 @@
 // src/controllers/ai.controller.js
-const {
-  getSynergyForChat,
-  sendSynergyToChat,
-} = require("../services/ai.service");
+const { getSynergyForChat, sendSynergyToChat } = require("../services/ai.service");
 
 async function getSynergyBullets(req, res) {
   try {
@@ -19,14 +16,19 @@ async function getSynergyBullets(req, res) {
     });
   } catch (err) {
     console.error("getSynergyBullets error:", err);
-    return res.status(500).json({ message: "Failed to generate synergy bullets" });
+    const status = err.statusCode || 500;
+
+    return res.status(status).json({
+      message: "Failed to generate synergy bullets",
+      error: process.env.NODE_ENV !== "production" ? err.message : undefined,
+    });
   }
 }
 
 async function sendSynergyBulletsToChat(req, res) {
   try {
     const { chatId } = req.params;
-    const force = Boolean(req.body?.force);
+    const force = String(req.body?.force || "false") === "true";
 
     const result = await sendSynergyToChat({ chatId, force });
 
@@ -39,7 +41,12 @@ async function sendSynergyBulletsToChat(req, res) {
     });
   } catch (err) {
     console.error("sendSynergyBulletsToChat error:", err);
-    return res.status(500).json({ message: "Failed to send synergy bullets to chat" });
+    const status = err.statusCode || 500;
+
+    return res.status(status).json({
+      message: "Failed to send synergy bullets to chat",
+      error: process.env.NODE_ENV !== "production" ? err.message : undefined,
+    });
   }
 }
 
